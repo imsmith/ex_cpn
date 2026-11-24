@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0 (unreleased)
+
+Breaking.
+
+- `ExCpn.Instance` no longer retries or retires transitions. `max_retries`
+  is gone. A failed or crashed action puts the instance in a terminal
+  `:failed` state with the marking intact; `await_quiescent/2` returns there
+  too. Journal event is now `{:failed, name, binding, reason}`.
+- `retry` guards are delegated to the host `:guard` function like `shell` and
+  `http`; the host owns attempt counts, as the grammar always intended.
+- `ExCpn.Marking.enabled/3` drops the `:skip` option.
+
 ## v0.1.0 (2026-11-12)
 
 Initial release.

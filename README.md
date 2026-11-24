@@ -57,7 +57,7 @@ Guards take one `{target expression}` pair:
 | `local` | Tcl `expr` subset over bound variables | `ExCpn.Expr`, inside the library |
 | `shell` | Readiness predicate for a CLI | The host, through the `:guard` option |
 | `http` | Readiness predicate for an HTTP request | The host, through the `:guard` option |
-| `retry` | Name of another transition | `ExCpn.Instance`: true once that transition is over its retry budget |
+| `retry` | Name of another transition | The host, through the `:guard` option; the host owns attempt counts |
 
 `ExCpn.Expr` supports `$var`, `$var(field)`, numbers, `"strings"`, parentheses,
 unary `!` and `-`, `* / %`, `+ -`, `< > <= >=`, `== != eq ne`, `&&`, `||`.
@@ -73,14 +73,14 @@ siblings. `fire/4` consumes one bound token per in-place and produces out
 tokens, which a host action may override. `run/4` fires to quiescence or a
 firing cap.
 
-Without a `:guard` evaluator, `shell` and `http` guards are disabled and their
-transitions never fire.
+Without a `:guard` evaluator, `shell`, `http`, and `retry` guards are disabled
+and their transitions never fire.
 
 ## Running a net
 
 `ExCpn.Instance` runs one net as a `gen_statem`. Lifecycle states are
-`:running`, `:busy` (a host action is in flight), and `:quiescent`. The
-marking is data, never a state.
+`:running`, `:busy` (a host action is in flight), `:quiescent`, and `:failed`
+(terminal). The marking is data, never a state.
 
 ```elixir
 actions = %{
@@ -92,18 +92,18 @@ actions = %{
   end
 }
 
-{:ok, pid} = ExCpn.Instance.start_link(net: net, actions: actions, max_retries: 3)
+{:ok, pid} = ExCpn.Instance.start_link(net: net, actions: actions)
 :ok = ExCpn.Instance.put_token(pid, "todo", %{"id" => 7})
 marking = ExCpn.Instance.await_quiescent(pid)
 ```
 
 A transition with a bound action runs it as a supervised task and fires
 only on success; the action may return `{:ok, produced}` to supply the out
-tokens. Failures and crashes count against `max_retries`; a transition over
-budget is retired, and any transition guarded by `retry <that-name>` becomes
-enabled, so the net models its own failure handling. Unbound transitions
-move tokens as their arcs say. A `:journal` callback receives every
-`{:fired, name, binding, marking}` and `{:failed, name, reason, count}`.
+tokens. A failure or crash ends the run: the instance enters `:failed`, the
+marking is left as it was, and the host that owns the job decides what that
+means. The instance keeps no retry counts. Unbound transitions move tokens as
+their arcs say. A `:journal` callback receives every
+`{:fired, name, binding, marking}` and `{:failed, name, binding, reason}`.
 Stopping the instance stops its task supervisor, so no action outlives it.
 Instances register under an atom `:name` or any `:via` tuple, such as a
 `Registry` key.

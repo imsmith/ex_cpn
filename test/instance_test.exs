@@ -46,37 +46,41 @@ defmodule ExCpn.InstanceTest do
     assert Instance.state(pid) == :quiescent
   end
 
-  test "a failing action is retried up to the budget, then its retry guard routes the token" do
+  test "a failing action ends the run in :failed with the marking intact" do
     test = self()
     actions = %{"publish" => fn _, _ -> {:error, :boom} end}
-
-    pid =
-      start_supervised!(
-        {Instance, net: net(), actions: actions, max_retries: 2, journal: &send(test, &1)}
-      )
+    pid = start_supervised!({Instance, net: net(), actions: actions, journal: &send(test, &1)})
 
     marking = Instance.await_quiescent(pid)
-    assert marking["failed"] == [%{}]
+    assert Instance.state(pid) == :failed
+    assert marking["hashed"] == [%{}]
     assert marking["done"] == []
-    assert_received {:failed, "publish", :boom, 1}
-    assert_received {:failed, "publish", :boom, 2}
-    assert_received {:fired, "give-up", _, _}
+    assert_received {:failed, "publish", %{"h" => %{}}, :boom}
+    refute_received {:fired, "give-up", _, _}
+  end
+
+  test "a retry guard is the host's call" do
+    host = fn %ExCpn.Net.Guard{target: :retry, expr: "publish"}, _ -> true end
+    enabled = ExCpn.Marking.enabled(net(), %{"hashed" => [%{}]}, guard: host)
+    assert "give-up" in Enum.map(enabled, fn {t, _} -> t.name end)
+
+    assert ExCpn.Marking.enabled(net(), %{"hashed" => [%{}]}) |> Enum.map(fn {t, _} -> t.name end) ==
+             ["publish"]
   end
 
   @tag :capture_log
-  test "a crashing action counts as a failure, not an instance crash" do
+  test "a crashing action fails the run, not the instance" do
     test = self()
     actions = %{"hash" => fn _, _ -> raise "nope" end}
-
-    pid =
-      start_supervised!(
-        {Instance, net: net(), actions: actions, max_retries: 1, journal: &send(test, &1)}
-      )
+    pid = start_supervised!({Instance, net: net(), actions: actions, journal: &send(test, &1)})
 
     marking = Instance.await_quiescent(pid)
     assert marking["todo"] == [%{}]
-    assert_received {:failed, "hash", {:crashed, {%RuntimeError{message: "nope"}, _}}, 1}
-    assert Instance.state(pid) == :quiescent
+
+    assert_received {:failed, "hash", %{"t" => %{}},
+                     {:crashed, {%RuntimeError{message: "nope"}, _}}}
+
+    assert Instance.state(pid) == :failed
   end
 
   test "stopping the instance stops an in-flight action" do

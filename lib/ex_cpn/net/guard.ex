@@ -1,8 +1,9 @@
 defmodule ExCpn.Net.Guard do
   @moduledoc """
-  A transition guard. `:local` guards are evaluated by `ExCpn.Expr`; `:shell`
-  and `:http` are delegated to the host; `:retry` names another transition
-  and holds once that transition has exhausted its retry budget.
+  A transition guard. `:local` guards are evaluated by `ExCpn.Expr`; `:shell`,
+  `:http`, and `:retry` are delegated to the host. A `:retry` guard names another
+  transition; the host holds that transition's attempt count and decides when
+  the guard is true.
   """
   @enforce_keys [:target, :expr]
   defstruct [:target, :expr]

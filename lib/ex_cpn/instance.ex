@@ -1,7 +1,12 @@
 defmodule ExCpn.Instance do
   @moduledoc """
   One running net as a `gen_statem`. Lifecycle states are `:running`, `:busy` (a host action is
-  in flight), and `:quiescent` (nothing enabled). The marking is data, never a state.
+  in flight), `:quiescent` (nothing enabled), and `:failed` (a host action failed; terminal).
+  The marking is data, never a state.
+
+  A transducer is a finite process: a failed action fails the run. The instance does not retry
+  and keeps no counts; the host that owns the job decides what a failure means. A `retry` guard
+  is evaluated by the host's `:guard` function like `shell` and `http`.
 
   Options:
 
@@ -9,11 +14,9 @@ defmodule ExCpn.Instance do
     * `:actions` - `%{transition_name => action}`; see `t:action/0`. Bound transitions run their
       action under a `Task.Supervisor` owned by the instance before firing. Unbound transitions
       move tokens as the arcs say.
-    * `:guard` - evaluator for `shell`/`http` guards; see `t:guard_fun/0`
+    * `:guard` - evaluator for `shell`/`http`/`retry` guards; see `t:guard_fun/0`
     * `:journal` - `(event -> any)`; events are `{:fired, name, binding, marking}` and
-      `{:failed, name, reason, count}`
-    * `:max_retries` - failures before a transition is retired and its `retry` guard holders
-      become enabled (default 3)
+      `{:failed, name, binding, reason}`
     * `:name` - registration: an atom, or any `:gen_statem` server name such as
       `{:via, Registry, {MyRegistry, key}}`
 
@@ -27,18 +30,18 @@ defmodule ExCpn.Instance do
   @typedoc """
   A host action for a transition. Receives the transition name and the binding (`%{var => token}`).
   `{:ok, produced}` supplies out tokens by place; `:ok` lets the arcs decide; `{:error, reason}`
-  or a raise counts as one failure.
+  or a raise fails the run.
   """
   @type action :: (String.t(), Marking.binding() ->
                      :ok | {:ok, %{String.t() => Net.token()}} | {:error, term})
 
-  @typedoc "Host evaluator for `shell` and `http` guards."
+  @typedoc "Host evaluator for `shell`, `http`, and `retry` guards."
   @type guard_fun :: (Net.Guard.t(), Marking.binding() -> boolean)
 
   @typedoc "Journal event."
   @type event ::
           {:fired, String.t(), Marking.binding(), Marking.marking()}
-          | {:failed, String.t(), term, pos_integer}
+          | {:failed, String.t(), Marking.binding(), term}
 
   defstruct [
     :net,
@@ -48,8 +51,6 @@ defmodule ExCpn.Instance do
     :task,
     :tasks,
     actions: %{},
-    retries: %{},
-    max_retries: 3,
     last: nil
   ]
 
@@ -84,15 +85,15 @@ defmodule ExCpn.Instance do
   def marking(ref), do: :gen_statem.call(ref, :marking)
 
   @doc "The lifecycle state."
-  @spec state(:gen_statem.server_ref()) :: :running | :busy | :quiescent
+  @spec state(:gen_statem.server_ref()) :: :running | :busy | :quiescent | :failed
   def state(ref), do: :gen_statem.call(ref, :state)
 
-  @doc "Adds a token to a place and wakes a quiescent instance."
+  @doc "Adds a token to a place and wakes a quiescent instance. A failed instance stays failed."
   @spec put_token(:gen_statem.server_ref(), String.t(), Net.token()) :: :ok
   def put_token(ref, place, token), do: :gen_statem.call(ref, {:put, place, token})
 
   @doc """
-  Blocks until the instance has nothing left to fire, then returns the marking.
+  Blocks until the instance has nothing left to fire, or has failed, then returns the marking.
 
   On a net that never quiesces (a self-loop with no guard) this only returns by `timeout`.
   """
@@ -115,8 +116,7 @@ defmodule ExCpn.Instance do
       tasks: tasks,
       actions: Keyword.get(opts, :actions, %{}),
       guard: Keyword.get(opts, :guard),
-      journal: Keyword.get(opts, :journal, fn _ -> :ok end),
-      max_retries: Keyword.get(opts, :max_retries, 3)
+      journal: Keyword.get(opts, :journal, fn _ -> :ok end)
     }
 
     {:ok, :running, data}
@@ -143,14 +143,13 @@ defmodule ExCpn.Instance do
       else: {:keep_state, data, reply}
   end
 
-  def handle_event({:call, from}, :await, :quiescent, data),
+  def handle_event({:call, from}, :await, state, data) when state in [:quiescent, :failed],
     do: {:keep_state_and_data, [{:reply, from, data.marking}]}
 
   def handle_event({:call, _}, :await, _state, _data), do: {:keep_state_and_data, [:postpone]}
 
   def handle_event(kind, :advance, :running, data) when kind in [:internal, :state_timeout] do
-    retired = for {name, n} <- data.retries, n >= data.max_retries, do: name
-    opts = [guard: &guard(&1, &2, data), after: data.last, skip: retired]
+    opts = [guard: &guard(&1, &2, data), after: data.last]
 
     case Marking.enabled(data.net, data.marking, opts) do
       [] -> {:next_state, :quiescent, data}
@@ -171,10 +170,10 @@ defmodule ExCpn.Instance do
         {:next_state, :running, fired(data, t, binding, produced)}
 
       {:error, why} ->
-        {:next_state, :running, failed(data, t, why)}
+        {:next_state, :failed, failed(data, t, binding, why)}
 
       other ->
-        {:next_state, :running, failed(data, t, {:bad_return, other})}
+        {:next_state, :failed, failed(data, t, binding, {:bad_return, other})}
     end
   end
 
@@ -182,9 +181,9 @@ defmodule ExCpn.Instance do
         :info,
         {:DOWN, ref, :process, _pid, reason},
         :busy,
-        %{task: {ref, t, _}} = data
+        %{task: {ref, t, binding}} = data
       ) do
-    {:next_state, :running, failed(%{data | task: nil}, t, {:crashed, reason})}
+    {:next_state, :failed, failed(%{data | task: nil}, t, binding, {:crashed, reason})}
   end
 
   def handle_event(:info, _msg, _state, _data), do: :keep_state_and_data
@@ -210,16 +209,11 @@ defmodule ExCpn.Instance do
     %{data | marking: marking, last: t.name}
   end
 
-  defp failed(data, t, reason) do
-    retries = Map.update(data.retries, t.name, 1, &(&1 + 1))
-    data.journal.({:failed, t.name, reason, retries[t.name]})
-    %{data | retries: retries, last: t.name}
+  defp failed(data, t, binding, reason) do
+    data.journal.({:failed, t.name, binding, reason})
+    %{data | last: t.name}
   end
 
-  # A retired transition (over budget) is never enabled; its `retry` guard holders become enabled.
-  defp guard(%{target: :retry, expr: name}, _binding, data), do: retired?(data, name)
   defp guard(g, binding, %{guard: f}) when is_function(f, 2), do: f.(g, binding) == true
   defp guard(_, _, _), do: false
-
-  defp retired?(data, name), do: Map.get(data.retries, name, 0) >= data.max_retries
 end
