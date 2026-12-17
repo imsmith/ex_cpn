@@ -127,8 +127,10 @@ defmodule ExCpn.Expr do
   end
 
   defp str(nil), do: nil
-  defp str(true), do: "1"
-  defp str(false), do: "0"
+  # Tcl's JSON booleans are the words `true` and `false`, so a guard written
+  # `$r(presence) eq true` holds for a decoded boolean as it does for the word.
+  defp str(true), do: "true"
+  defp str(false), do: "false"
   defp str(v), do: to_string(v)
 
   # --- lexer ---------------------------------------------------------------

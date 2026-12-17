@@ -17,6 +17,14 @@ defmodule ExCpn.ExprTest do
     refute Expr.truthy?(~s|$s(current-state) eq "pending-authentication"|, @b)
   end
 
+  test "a decoded JSON boolean compares as the word Tcl spells it" do
+    b = %{"r" => %{"presence" => true, "armed" => false}}
+    assert Expr.truthy?("$r(presence) eq true", b)
+    refute Expr.truthy?("$r(presence) eq false", b)
+    assert Expr.truthy?("$r(armed) eq false", b)
+    assert Expr.truthy?("$r(presence) == 1", b)
+  end
+
   test "precedence and arithmetic" do
     assert Expr.truthy?("1 + 2 * 3 == 7", %{})
     assert Expr.truthy?("(1 + 2) * 3 == 9", %{})
